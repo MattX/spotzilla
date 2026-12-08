@@ -1,54 +1,19 @@
-import youtube_dl
 import pylast
 from difflib import SequenceMatcher
 import eyed3
 import configparser
 import sys
+import logging
+
+
+logger = logging.getLogger("download")
+
 
 CONFIDENCE_THRESHOLD = 0.8
 
 
-class BColors:
-    HEADER = '\033[95m'
-    OKBLUE = '\033[94m'
-    OKGREEN = '\033[92m'
-    WARNING = '\033[93m'
-    FAIL = '\033[91m'
-    ENDC = '\033[0m'
-    BOLD = '\033[1m'
-    UNDERLINE = '\033[4m'
-
-def bold(s):
-    return BColors.BOLD + s + BColors.ENDC
-
-
 def similar(a, b):
     return SequenceMatcher(None, a, b).ratio()
-
-
-class VariableHook:
-    def __init__(self):
-        self.hook = self.hookwarning
-
-    def hookwarning(self, d):
-        print("Warning: called unregistered hook!")
-
-    def set_hook(self, h):
-        self.hook = h
-
-    def forward_hook(self, d):
-        self.hook(d)
-
-
-class SilentLogger(object):
-    def debug(self, msg):
-        pass
-
-    def warning(self, msg):
-        pass
-
-    def error(self, msg):
-        print(msg)
 
 
 class Track:
@@ -76,45 +41,48 @@ def get_lastfm_network():
     c = c['auth']
     return pylast.LastFMNetwork(api_key=c['api_key'], api_secret=c['secret'], username=c['username'], password_hash=c['password_hash'])
 
+network = get_lastfm_network()
 
-def download(url, ytdl, vh, tracks, network):
+
+def download(task, ytdl, variable_hook, orchestrator):
     """
     Do the heavy lifting
     """
     filename = None
+
     def hook(d):
         nonlocal filename
         if filename is None and d['status'] in ["downloading", "finished"]:
             filename = d['filename']
         if d['status'] == "downloading":
-            print("\r   Downloading...          ", end="")
+            orchestrator.msg_queue.put(orchestrator.Message(task.task_id, 'downloading', None))
         elif d['status'] == "finished":
-            print("\r   Converting...          ", end="")
-        sys.stdout.flush()
-    vh.set_hook(hook)
+            orchestrator.msg_queue.put(orchestrator.Message(task.task_id, 'converting', None))
+    variable_hook.set_hook(hook)
 
-    print("{}=> Downloading {}.{}".format(BColors.HEADER, url, BColors.ENDC))
-    print("   Starting", end="")
-    info = ytdl.extract_info(url, download=True)
-    print("\r   Done.           ")
-    
+    orchestrator.msg_queue.put(orchestrator.Message(task.task_id, 'started', None))
+    info = ytdl.extract_info(task.url, download=True)
+
     vid_title = info["title"]
-    print("   Video title is {}. Querying on last.fm... ".format(vid_title), end="")
+    track = Track(None, vid_title, None, None, None, True)
+    presumed_title = None
+    presumed_artist = None
+
+    orchestrator.msg_queue.put(orchestrator.Message(task.task_id, 'querying', track))
+
     r = network.search_for_track("", vid_title)
     count = r.get_total_result_count()
     r = r.get_next_page()
 
-    track = Track(None, vid_title, None, None, r, True)
-    presumed_title = None
-    presumed_artist = None
+    track.search_results = r
 
     if count == 0:
-        print("No results found.")
+        print("   No results found.")
         score = 0
     else:
         best_title = r[0].title
         best_artist = r[0].artist.name
-        print("\n   Best found: {} - {}. ".format(bold(best_artist), bold(best_title)), end="")
+        print("   Best found: {} - {}. ".format(best_artist, best_title), end="")
         parts = [p.strip() for p in vid_title.split("-")]
         if len(parts) == 1:
             presumed_title = parts[0]
@@ -127,7 +95,7 @@ def download(url, ytdl, vh, tracks, network):
         else:
             score = 0
 
-        print("Confidence: {:.0f}%. ".format(score*100), end="")
+        print("   Confidence: {:.0f}%. ".format(score*100), end="")
 
     # Spin just in case the hook hasn't been called
     while filename is None:
@@ -136,62 +104,15 @@ def download(url, ytdl, vh, tracks, network):
     track.fname = ".".join(filename.split(".")[:-2] + ["mp3"])
 
     if score > CONFIDENCE_THRESHOLD:
-        print("{}Saving information.{}".format(BColors.OKGREEN, BColors.ENDC))
+        print("Saving information")
         track.artist = best_artist
         track.title = best_title
         track.need_help = False
         track.write()
     else:
-        print("{}I'll need some help.{}".format(BColors.WARNING, BColors.ENDC))
+        print("Need help")
         track.artist = presumed_artist
         track.title = presumed_title
 
-    tracks.append(track)
-
-
-vh = VariableHook()
-ydl_opts = {
-        'postprocessors': [{
-            'key': 'FFmpegExtractAudio',
-            'preferredcodec': 'mp3',
-            }],
-        'progress_hooks': [vh.forward_hook],
-        'outtmpl': "%(title)s.%(id)s.%(ext)s",
-        'logger': SilentLogger()
-        }
-
-tracks = []
-
-network = get_lastfm_network()
-
-with youtube_dl.YoutubeDL(ydl_opts) as ytdl:
-    for track in sys.argv[1:]:
-        download(track, ytdl, vh, tracks, network)
-        print()
-
-print("=> Downloading done.")
-
-for track in tracks:
-    if track.need_help:
-        continue
-    
-    print("   Track {}: written as {} - {}.".format(bold(track.vid_title), bold(track.artist), bold(track.title)))
-
-
-for track in tracks:
-    if not track.need_help:
-        continue
-
-    print("   Track {}:".format(bold(track.vid_title)))
-    in_artist = input("     Artist [{}]? ".format(track.artist)).strip()
-    if in_artist:
-        track.artist = in_artist
-
-    in_title = input("     Title [{}]? ".format(track.title)).strip()
-    if in_title:
-        track.title = in_title
-
-    track.write()
-
-print("=> All set.")
+    orchestrator.msg_queue.put(orchestrator.Message(task.task_id, 'finished', track))
 
